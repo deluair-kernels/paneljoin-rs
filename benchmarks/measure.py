@@ -165,6 +165,7 @@ def main():
     }
     record = {
         "host": host,
+        "cargo_lock_sha256": sha((ROOT / "Cargo.lock").read_bytes()),
         "native_workers": 4,
         "runs": RUNS,
         "calls_per_sample": calls,

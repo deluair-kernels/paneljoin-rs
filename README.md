@@ -64,11 +64,11 @@ Median milliseconds per full panel on Apple M4, 9 samples after warmup. Ratios d
 
 | Kernel | Rust ms | Clang ms | NumPy ms | R ms | vs Clang | vs NumPy | vs R |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| Backward | 0.07582 | 0.12010 | 2.23733 | 4.49801 | 1.58× | 29.51× | 59.33× |
-| Forward | 0.09257 | 0.09540 | 2.80125 | 4.38499 | 1.03× | 30.26× | 47.37× |
-| Nearest | 0.10584 | 0.10550 | 4.76496 | 9.57203 | 1.00× | 45.02× | 90.44× |
-| Rolling peers | 0.12900 | 0.13460 | 5.25854 | 6.26683 | 1.04× | 40.76× | 48.58× |
-| Pair hash | 0.04495 | 0.04500 | 1.03996 | 46.44394 | 1.00× | 23.13× | 1033.14× |
+| Backward | 0.12195 | 0.15170 | 2.73712 | 5.11003 | 1.24× | 22.44× | 41.90× |
+| Forward | 0.10637 | 0.15140 | 3.14971 | 4.69899 | 1.42× | 29.61× | 44.18× |
+| Nearest | 0.17415 | 0.19330 | 6.23133 | 11.07883 | 1.11× | 35.78× | 63.62× |
+| Rolling peers | 0.19740 | 0.22130 | 5.99700 | 7.36404 | 1.12× | 30.38× | 37.31× |
+| Pair hash | 0.07301 | 0.07420 | 1.18312 | 55.19509 | 1.02× | 16.20× | 755.97× |
 
 Maximum absolute differences from Rust across every output element follow. Sums include −1 for misses and use zero-based positions within each industry.
 

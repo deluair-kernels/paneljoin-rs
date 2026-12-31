@@ -5,10 +5,10 @@ edition="2024"
 license="MIT"
 
 [dependencies]
-arrow-array = "57.3.3"
-arrow-schema = "57.3.3"
-arrow-ipc = "57.3.3"
-parquet = {version="57.3.3", default-features=false, features=["arrow","snap","zstd","flate2-zlib-rs","lz4"]}
+arrow-array = "60.3.0"
+arrow-schema = "60.3.0"
+arrow-ipc = "60.3.0"
+parquet = {version="60.3.0", default-features=false, features=["arrow","snap","zstd","flate2-zlib-rs","lz4"]}
 tempfile="3"
 rusqlite={version="0.37",features=["bundled"]}
 csv="1.4"

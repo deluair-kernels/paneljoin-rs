@@ -26,6 +26,10 @@ Run `./scripts/verify.sh` locally. It rejects hosted workflows and tracked runne
 - Full-panel checks use eight radix bits with a 1 MiB cache. DuckDB independently derives industry summaries, backward quote IDs and closed trailing windows. The FE graph decomposes by year. A separate query derives the complete expected largest-component membership. NumPy recomputes a clustered linear trend on the full panel.
 - A small rank-deficient design with a missing row checks all nine covariance modes against an observation-space reference, including a deterministic wild bootstrap. Maximum absolute errors and raw kernel samples are stored with hardware and tool versions.
 
+## Dependency follow-up
+
+The initial push surfaced [Dependabot alert 1](https://github.com/deluair/paneljoin-rs/security/dependabot/1) for the Thrift 0.23.0 dependency of Parquet 57.3.3. Arrow and Parquet 60.3.0 remove Thrift from the resolved dependency tree. The report records the lockfile SHA-256 alongside the empirical input digests.
+
 ## Boundaries
 
 SQLite cache size is a page budget. Process RSS, disk capacity, billion-row scaling and cross-host throughput are unmeasured. Disk operations are single-connection. Timers isolate pre-grouped slice kernels and do not measure the CLI, database staging or FE graph operations. The comparison does not time Stata, Polars or DuckDB. Unweighted single-measure collapse, numeric keys, one-way clustering and in-memory regression limit incumbent compatibility. HAC follows file order. See the [README](../README.md) for method conventions.

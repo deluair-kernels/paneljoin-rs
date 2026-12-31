@@ -106,7 +106,8 @@ else:
     saved = json.loads(RESULTS.read_text())
     assert old.strip() == render(saved)
     assert (
-        saved["sha256"] == live["sha256"]
+        saved["cargo_lock_sha256"] == live["cargo_lock_sha256"]
+        and saved["sha256"] == live["sha256"]
         and saved["input_sha256"] == live["input_sha256"]
     )
     for name, info in saved["results"].items():
