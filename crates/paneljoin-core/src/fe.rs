@@ -1,7 +1,7 @@
 use crate::{
     Result,
     disk::{batches, integers},
-    radix_hash,
+    radix_columns,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use std::{io::Write, path::Path};
@@ -54,10 +54,10 @@ pub(super) fn run(
                 .map(|s| integers(&b, s))
                 .collect::<Result<Vec<_>>>()?;
             let mut h = vec![0; b.num_rows()];
-            crate::radix_first(cols[0].values(), &mut h);
-            for c in &cols[1..] {
-                radix_hash(c.values(), &mut h)
-            }
+            radix_columns(
+                &cols.iter().map(|c| c.values().as_ref()).collect::<Vec<_>>(),
+                &mut h,
+            );
             for (j, hash) in h.into_iter().enumerate() {
                 tuple.clear();
                 for c in &cols {

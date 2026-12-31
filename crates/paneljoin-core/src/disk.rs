@@ -1,8 +1,8 @@
-use crate::{Direction, Result, radix_hash};
+use crate::{Direction, Result, radix_columns};
 use arrow_array::{Array, Float64Array, Int64Array, RecordBatch, RecordBatchReader};
 use arrow_schema::{DataType, Schema};
 use parquet::arrow::{ProjectionMask, arrow_reader::ParquetRecordBatchReaderBuilder};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, params};
 use std::{fs::File, io::Write, path::Path};
 
 pub enum Operation<'a> {
@@ -49,7 +49,11 @@ impl Engine {
         op: Operation<'_>,
         mut out: impl Write,
     ) -> Result<()> {
-        if keys.is_empty() || self.radix_bits > 16 || self.cache_mib == 0 {
+        if keys.is_empty()
+            || keys.iter().any(|s| s.is_empty())
+            || self.radix_bits > 16
+            || self.cache_mib == 0
+        {
             return Err("invalid keys or cache/radix configuration".into());
         }
         let tmp = tempfile::tempdir()?;
@@ -104,12 +108,19 @@ pub(crate) fn batches(
     integers: &[&str],
     value: Option<&str>,
 ) -> Result<Box<dyn RecordBatchReader>> {
+    projected(path, integers, value.as_slice())
+}
+pub(crate) fn projected(
+    path: &Path,
+    integers: &[&str],
+    values: &[&str],
+) -> Result<Box<dyn RecordBatchReader>> {
     let project = |schema: &Schema| -> Result<Vec<usize>> {
         let mut indices = Vec::new();
         for (name, kind) in integers
             .iter()
             .map(|s| (*s, DataType::Int64))
-            .chain(value.map(|s| (s, DataType::Float64)))
+            .chain(values.iter().map(|&s| (s, DataType::Float64)))
         {
             let i = schema.index_of(name)?;
             if schema.field(i).data_type() != &kind
@@ -124,7 +135,15 @@ pub(crate) fn batches(
         Ok(indices)
     };
     let f = File::open(path)?;
-    Ok(match path.extension().and_then(|s| s.to_str()) {
+    let gzip = path.extension().is_some_and(|s| s == "gz");
+    let stem = path.with_extension("");
+    let ext = if gzip { stem.as_path() } else { path }
+        .extension()
+        .and_then(|s| s.to_str());
+    Ok(match ext {
+        Some(kind @ ("csv" | "json" | "jsonl" | "ndjson")) => {
+            return crate::text::reader(f, kind, gzip, integers, values);
+        }
         Some("parquet" | "pq") => {
             let reader = ParquetRecordBatchReaderBuilder::try_new(f)?;
             let mask = ProjectionMask::roots(reader.parquet_schema(), project(reader.schema())?);
@@ -191,10 +210,10 @@ fn load(
         let t = time.map(|s| integers(&b, s)).transpose()?;
         let x = value.map(|s| column::<Float64Array>(&b, s)).transpose()?;
         let mut hashes = vec![0; b.num_rows()];
-        crate::radix_first(cols[0].values(), &mut hashes);
-        for c in &cols[1..] {
-            radix_hash(c.values(), &mut hashes)
-        }
+        radix_columns(
+            &cols.iter().map(|c| c.values().as_ref()).collect::<Vec<_>>(),
+            &mut hashes,
+        );
         // Stable counting scatter keeps each spill range contiguous without
         // permuting the input columns or losing original row identities.
         let mut ends = vec![0usize; 1 << bits];
@@ -218,7 +237,10 @@ fn load(
             for c in &cols {
                 k.extend(c.value(j).to_be_bytes());
             }
-            let v = x.filter(|c| c.is_valid(j)).map(|c| c.value(j));
+            let v = x
+                .filter(|c| c.is_valid(j))
+                .map(|c| c.value(j))
+                .filter(|v| !v.is_nan());
             if v.is_some_and(|a| !a.is_finite()) {
                 return Err("nonfinite measure".into());
             }
@@ -237,45 +259,40 @@ fn load(
 
 fn join(db: &Connection, d: Direction, tol: u64, out: &mut impl Write) -> Result<()> {
     writeln!(out, "row,right_row,value")?;
-    let mut prev = db
-        .prepare("SELECT t,i,x FROM b WHERE p=? AND k=? AND t<=? ORDER BY t DESC,i DESC LIMIT 1")?;
-    let mut next =
-        db.prepare("SELECT t,i,x FROM b WHERE p=? AND k=? AND t>=? ORDER BY t,i LIMIT 1")?;
-    let mut scan = db.prepare("SELECT p,k,t,i FROM a ORDER BY p,k,t,i")?;
-    let mut rows = scan.query([])?;
-    while let Some(r) = rows.next()? {
-        let p: i64 = r.get(0)?;
-        let k = r.get_ref(1)?.as_blob()?;
-        let t: i64 = r.get(2)?;
-        let id: i64 = r.get(3)?;
-        let get = |s: &mut rusqlite::Statement| {
-            s.query_row(params![p, k, t], |a| {
-                Ok((
-                    a.get(0)?,
-                    (a.get::<_, i64>(1)?, a.get::<_, Option<f64>>(2)?),
-                ))
-            })
-            .optional()
-        };
-        let a = if d == Direction::Forward {
-            None
-        } else {
-            get(&mut prev)?
-        };
-        let b = if d == Direction::Backward {
-            None
-        } else {
-            get(&mut next)?
-        };
-        match d.select(t, a, b, tol) {
-            Some((j, x)) => {
-                write!(out, "{id},{j},")?;
-                if let Some(v) = x {
-                    write!(out, "{v}")?
-                }
-                writeln!(out)?
+    // Seek once per left group. Only the two bracketing quotes stay live.
+    let mut groups = db.prepare("SELECT DISTINCT p,k FROM a ORDER BY p,k")?;
+    let mut left = db.prepare("SELECT t,i FROM a WHERE p=? AND k=? ORDER BY t,i")?;
+    let mut right = db.prepare("SELECT t,i,x FROM b WHERE p=? AND k=? ORDER BY t,i")?;
+    let mut keys = groups.query([])?;
+    while let Some(key) = keys.next()? {
+        let p: i64 = key.get(0)?;
+        let k = key.get_ref(1)?.as_blob()?;
+        let mut probes = left.query(params![p, k])?;
+        let mut quotes = right.query_map(params![p, k], |a| {
+            Ok((
+                a.get::<_, i64>(0)?,
+                (a.get::<_, i64>(1)?, a.get::<_, Option<f64>>(2)?),
+            ))
+        })?;
+        let mut before = None;
+        let mut after = quotes.next().transpose()?;
+        while let Some(r) = probes.next()? {
+            let t: i64 = r.get(0)?;
+            let id: i64 = r.get(1)?;
+            while after.is_some_and(|(u, _)| u < t || (u == t && d != Direction::Forward)) {
+                before = after;
+                after = quotes.next().transpose()?;
             }
-            None => writeln!(out, "{id},,")?,
+            match d.select(t, before, after, tol) {
+                Some((j, x)) => {
+                    write!(out, "{id},{j},")?;
+                    if let Some(v) = x {
+                        write!(out, "{v}")?
+                    }
+                    writeln!(out)?
+                }
+                None => writeln!(out, "{id},,")?,
+            }
         }
     }
     Ok(())
@@ -286,6 +303,7 @@ struct Moments {
     n: i64,
     sum: f64,
     correction: f64,
+    origin: f64,
     mean: f64,
     m2: f64,
 }
@@ -304,13 +322,30 @@ impl Moments {
             (v - s) + self.sum
         };
         self.sum = s;
+        // Welford in coordinates relative to the first surviving singleton.
+        if self.n == 1 {
+            self.origin = self.sum + self.correction;
+            self.mean = 0.;
+            self.m2 = 0.;
+            return;
+        }
+        let x = x - self.origin;
         let delta = x - self.mean;
         self.mean += delta * sign as f64 / self.n as f64;
         self.m2 += delta * (x - self.mean) * sign as f64;
-        if self.n == 1 {
-            self.m2 = 0.;
-            self.mean = self.sum + self.correction
+    }
+    // Subtracting a dominant outlier can erase the entire residual variance.
+    fn remove(&mut self, x: f64, id: i64, rebuild: &mut rusqlite::Statement) -> Result<()> {
+        let old = self.m2;
+        self.change(x, -1);
+        if self.n > 1 && (self.m2 < old * 1e-6 || !self.m2.is_finite()) {
+            *self = Self::default();
+            let mut rows = rebuild.query([id])?;
+            while let Some(row) = rows.next()? {
+                self.change(row.get(0)?, 1)
+            }
         }
+        Ok(())
     }
     fn emit(self, out: &mut impl Write, min: Option<f64>, max: Option<f64>) -> Result<()> {
         let s = self.sum + self.correction;
@@ -320,11 +355,13 @@ impl Moments {
         write!(out, ",{},{}", self.n, s)?;
         let var = (self.n > 1).then(|| self.m2.max(0.) / (self.n - 1) as f64);
         for v in [
-            (self.n > 0).then(|| s / self.n as f64),
+            (self.n > 0).then_some(s / self.n as f64),
             var,
             var.map(f64::sqrt),
             min,
             max,
+            var.map(|v| (v / self.n as f64).sqrt()),
+            max.zip(min).map(|(a, b)| a - b),
         ] {
             write!(out, ",")?;
             if let Some(x) = v {
@@ -353,7 +390,7 @@ fn stats(db: &Connection, keys: &[&str], op: &Operation, out: &mut impl Write) -
     } else {
         write!(out, "row")?
     }
-    writeln!(out, ",count,sum,mean,variance,sd,min,max")?;
+    writeln!(out, ",count,sum,mean,variance,sd,min,max,semean,range")?;
     db.execute_batch("CREATE TABLE active(x REAL,i INTEGER,PRIMARY KEY(x,i)) WITHOUT ROWID;")?;
     let mut groups = db.prepare("SELECT p,k,count(*) FROM a GROUP BY p,k ORDER BY p,k")?;
     let mut g = groups.query([])?;
@@ -363,8 +400,11 @@ fn stats(db: &Connection, keys: &[&str], op: &Operation, out: &mut impl Write) -
     let mut exit = db.prepare(sql)?;
     let mut add = db.prepare("INSERT INTO active VALUES(?,?)")?;
     let mut del = db.prepare("DELETE FROM active WHERE x=? AND i=?")?;
-    let mut bounds =
-        db.prepare("SELECT (SELECT min(x) FROM active),(SELECT max(x) FROM active)")?;
+    let mut bounds = db.prepare(
+        "SELECT (SELECT x FROM active WHERE i<>?1 ORDER BY x,i LIMIT 1),
+        (SELECT x FROM active WHERE i<>?1 ORDER BY x DESC,i DESC LIMIT 1)",
+    )?;
+    let mut rebuild = db.prepare("SELECT x FROM active WHERE i<>?")?;
     let (lo, hi, loo) = match *op {
         Operation::Rolling {
             before,
@@ -467,23 +507,20 @@ fn stats(db: &Connection, keys: &[&str], op: &Operation, out: &mut impl Write) -
             }
             while let Some((_, j, v)) = l.filter(|a| a.0 < t.saturating_sub(lo)) {
                 if let Some(x) = v {
-                    m.change(x, -1);
                     del.execute(params![x, j])?;
+                    m.remove(x, j, &mut rebuild)?;
                 }
                 l = lower.next().transpose()?;
             }
             let mut local = m;
             let exclude = r.get::<_, Option<f64>>(2)?.filter(|_| loo);
             if let Some(x) = exclude {
-                local.change(x, -1);
-                del.execute(params![x, id])?;
+                local.remove(x, id, &mut rebuild)?;
             }
-            let (min, max) = bounds.query_row([], |a| Ok((a.get(0)?, a.get(1)?)))?;
+            let (min, max) =
+                bounds.query_row([if loo { id } else { -1 }], |a| Ok((a.get(0)?, a.get(1)?)))?;
             write!(out, "{id}")?;
             local.emit(out, min, max)?;
-            if let Some(x) = exclude {
-                add.execute(params![x, id])?;
-            }
         }
     }
     Ok(())

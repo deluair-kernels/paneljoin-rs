@@ -11,3 +11,8 @@ arrow-ipc = "57.3.3"
 parquet = {version="57.3.3", default-features=false, features=["arrow","snap","zstd","flate2-zlib-rs","lz4"]}
 tempfile="3"
 rusqlite={version="0.37",features=["bundled"]}
+csv="1.4"
+serde_json={version="1",features=["float_roundtrip"]}
+serde="1"
+flate2="1"
+nalgebra={version="0.34",default-features=false,features=["std"]}

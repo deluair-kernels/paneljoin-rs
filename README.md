@@ -1,69 +1,98 @@
 # paneljoin-rs
 
-Join timestamped panels, summarize groups, and prune fixed effects from Parquet or Arrow IPC. The Rust library exposes allocation-free slice kernels and a file engine that stages ordered partitions on local disk. The CLI streams CSV to stdout.
+Join irregular panels, compute window and group statistics, and prune fixed effects from Parquet, Arrow IPC, CSV or JSON. The Rust engine stages ordered partitions in a temporary SQLite database. The CLI writes CSV to stdout. Separate slice kernels operate on arrays already in memory.
 
 ## Run
 
-Build with a current stable Rust toolchain and a C compiler for bundled SQLite.
+Build with stable Rust and a C compiler for bundled SQLite. These examples run on the included [49-industry daily panel](data/MANIFEST.md).
 
 ```sh
 cargo build --release --locked --bin paneljoin
 export PATH="$PWD/target/release:$PATH"
-paneljoin asof trades.parquet symbol time bid quotes.arrow backward 1000
-paneljoin rolling trades.parquet symbol time price 60000 0 true
-paneljoin peers wages.arrow firm,year wage
-paneljoin collapse wages.parquet firm,year wage
-paneljoin fe wages.parquet worker,firm+year true true
+paneljoin collapse data/ff49.csv.gz industry ret
+paneljoin peers data/ff49.csv.gz industry,year ret > peers.csv
+paneljoin rolling data/ff49.csv.gz industry day ret 30 0 true > windows.csv
+paneljoin fe data/ff49.csv.gz industry+year,day true true > levels.csv
+gzip -dc data/ff49.csv.gz | awk -F, 'NR==1 || $5>=0.02 || $5<=-0.02' > events.csv
+paneljoin asof data/ff49.csv.gz industry day ret events.csv backward 5 > joined.csv
+paneljoin ols data/ff49.csv.gz ret day crv1:industry
 ```
 
-Keys and timestamps must be non-null Arrow Int64. Convert dates to a common integer unit before joining. Tolerance and window widths use that unit. The measure must be Float64, with nulls allowed and nonfinite values rejected. Use `.parquet` or `.pq` for Parquet, `.arrows` for IPC streams and `.arrow` for IPC files. Input order is unrestricted. Use zero-based `row` and `right_row` to align output with input files. Partition order can differ from input order.
+Set `PANELJOIN_CACHE_MIB` (default 64) and `PANELJOIN_RADIX_BITS` (default 8, range 0–16) for disk operations. The cache target controls SQLite pages. Reader batches, temporary sorting and other allocations add to resident memory. Allow local space for staged rows and indexes.
 
-## Semantics
+## Data and semantics
 
-- **ASOF** matches within the exact key tuple. Backward takes the last right row at or before the probe. Forward takes the first at or after it. Nearest minimizes absolute time distance and breaks ties backward. The tolerance is inclusive. Unmatched right fields are blank. A matched null keeps its row ID.
-- **Rolling** uses the closed interval [t − before, t + after]. The last flag excludes the current row, retaining other rows with the same timestamp. **Peers** excludes the current row from its entire group. Three ordered cursors advance the probe and both window endpoints. A disk index maintains extrema.
-- **Statistics** skip nulls. Outputs include count, compensated sum, mean, sample variance, standard deviation, minimum and maximum. Removing or adding x with sign s updates the mean by s(x − μ)/n′ and the centered sum of squares by s(x − μ)(x − μ′). Variance divides by n − 1. Empty sums are zero, undefined results blank.
-- **Collapse** adds row, missing and distinct counts, first and last in input order, their nonmissing counterparts, quartiles and interquartile range. At probability p, take ordered rank ceil(np) or average ranks np and np + 1 for integral np, counting from one.
-- **FE** separates dimensions with commas and forms a joint level with `+`. IDs are positive, possibly sparse and local to the input. The first flag repeatedly removes rows incident to degree-one levels. The second keeps the component with most surviving rows, breaking ties by earliest input row. Union by size and path compression connect the levels of each surviving observation.
+- Use `.parquet` or `.pq`, `.arrow` for IPC files or `.arrows` for streams. Parquet projects required columns. IPC memory depends on producer batch size. Keys and timestamps must be non-null Int64. Measures must be Float64.
+- Text readers accept headered `.csv`, an array of objects in `.json` and successive objects in `.jsonl` or `.ndjson`. Append `.gz` for gzip. Requested fields must exist. Numeric strings are accepted. Empty measures, a single dot, NA, N/A, null and NaN are missing. Arrow nulls and NaNs are also missing. Infinity is rejected. Convert timestamps to a common integer unit. The included `day` field counts calendar days. Subtracting YYYYMMDD dates would give incorrect windows.
+- Input order is unrestricted. Use zero-based `row` and `right_row` for alignment. Results can arrive in partition order. The engine scatters batches by low hash bits. Ordered disk keys include the entire tuple and original row ID to disambiguate collisions and ties.
+- **ASOF** takes input, keys, time, measure, right file, direction and inclusive tolerance. Backward takes the last right row at or before the probe. Forward takes the first at or after it. Nearest breaks equal distances backward. A matched null keeps its row ID. Unmatched right fields are blank. After one seek per left group the merge advances through ordered quotes.
+- **Rolling** uses the closed interval [t − before, t + after]. The final flag excludes only the current row. **Peers** excludes it from its entire group. The engine maintains two window endpoints, a compensated sum, centered moments and an ordered index for extrema. It recomputes moments when removing a dominant observation would leave a tiny residual sum of squares.
+- **Statistics** skip missing measures. Outputs include count, sum, mean, sample variance, standard deviation, extrema, standard error of the mean and range. Empty sums are zero. Undefined statistics are blank. **Collapse** adds row, missing and distinct counts, first and last in input order, nonmissing counterparts, quartiles and interquartile range. At probability p use rank ceil(np) or average ranks np and np + 1 for integral np, counting from one.
+- **FE** separates dimensions with commas and combines columns with `+`. IDs are positive, possibly sparse and local to the input. The first flag repeatedly removes rows incident to degree-one levels. The second keeps the component with most surviving observations, breaking ties by earliest input row. Disk union-find operates on surviving levels.
 
-## Library
+## Least squares
 
-Add `paneljoin-core` from this workspace or the Git repository.
+`paneljoin ols INPUT Y X1,X2 MODE` fits an intercept and drops rows missing any model variable. This command materializes the design in memory. SVD retains singular values above the largest times machine epsilon times max(n, p). Diagnostics include rank, dropped rows, residual sum of squares, maximum leverage and condition number on the retained subspace. With aliased columns the coefficients and standard errors describe the minimum-norm solution. Individual aliased effects are unidentified.
 
-```rust
-use paneljoin_core::{asof, Direction, Engine, Operation, Result};
-use std::{io, path::Path};
+| Mode | Convention |
+|---|---|
+| `hc0`, `hc1`, `hc2`, `hc3` | Squared residuals, n/(n−rank) correction, or division by (1−leverage) to power one or two |
+| `crv1:ID`, `crv2:ID`, `crv3:ID` | One integer cluster key. CRV1 scales by G/(G−1) × (n−1)/(n−rank). CRV2 uses the inverse square root of the within-cluster residual maker. CRV3 uses its inverse and (G−1)/G scaling around the full fit |
+| `hac:5` | Bartlett weights through lag 5 in complete-case file order, one series, no finite-sample correction |
+| `wild:999:42` | 999 fixed-design wild bootstrap draws using independent Rademacher signs on raw residuals, nonzero seed 42 |
 
-fn match_quotes(quotes: &[i64], trades: &[i64]) -> Vec<usize> {
-    let mut positions = vec![usize::MAX; trades.len()];
-    asof(quotes, trades, Direction::Backward, 1000, &mut positions);
-    positions
-}
+Singular leverage adjustments and fits without residual degrees of freedom fail. FE pruning and OLS are independent commands. OLS does not absorb fixed effects or infer panel boundaries for HAC.
 
-fn summarize(path: &Path) -> Result<()> {
-    let engine = Engine { cache_mib: 64, radix_bits: 8 };
-    engine.run(path, &["firm", "year"], "", "wage",
-               Operation::Collapse, io::stdout().lock())
-}
-```
+## Empirical results
 
-Pass sorted quotes for one group to `asof`. It returns positions through the output buffer, using `usize::MAX` for misses. `radix_first` hashes one column, then `radix_hash` folds each subsequent column into the same buffer. Hash equality alone never establishes identity in the file engine.
+The [FF49 extract](data/MANIFEST.md) spans January 3, 2000 through October 30, 2026. Coal had the highest sample standard deviation among the 49 series and Food the lowest. These are descriptive statistics of the staged returns.
 
-## Execution limits
+<!-- measurements -->
+Across 330,652 observations, 51,495 industry-days had an absolute return of at least 2%. Each industry has 6,748 daily observations. The table shows arithmetic means and sample standard deviations in percent.
 
-Each batch is scattered by low hash bits into disk-backed SQLite key ranges. Full tuple bytes disambiguate collisions. The file join seeks predecessor and successor records in the ordered index. Slice searches use NEON on little-endian 64-bit ARM with NEON enabled for backward and forward, and scalar binary searches for nearest, tails and other targets.
+| Industry | Mean | SD | Minimum | Maximum | Days with ≥2% absolute return |
+|---|---:|---:|---:|---:|---:|
+| Food | 0.0315% | 1.0072% | -8.74% | 9.07% | 320 |
+| Coal | 0.0651% | 3.1657% | -19.33% | 21.34% | 2,789 |
+| Oil | 0.0530% | 1.7842% | -19.89% | 19.12% | 1,236 |
+| Chips | 0.0582% | 1.9623% | -14.03% | 16.85% | 1,477 |
+| Banks | 0.0440% | 1.8338% | -16.96% | 16.94% | 1,023 |
 
-The cache setting targets SQLite pages. Reader batches, sorting and runtime allocations consume additional memory. Parquet reads project required columns. IPC memory depends on the producer's batch size. Allow local temporary storage for inputs and indexes. Disk execution is single-threaded. Floating-point removal can lose precision in ill-conditioned windows. Collapse handles one unweighted measure per invocation and a fixed set of statistics. Arbitrary Stata options, weights and string keys are outside this interface.
+## Same-host kernel timings
 
-## Kernel measurements
+Median milliseconds per full panel on Apple M4, 9 samples after warmup. Ratios divide each reference time by Rust time. Values below 1 mean the reference was faster.
 
-[Measured samples and compiler versions](benchmarks/results.json) on Apple M5 Max. Each median covers 11 timed samples after warmup, normalized per call over 64 calls per sample. Speedup is reference time divided by Rust time.
+| Kernel | Rust ms | Clang ms | NumPy ms | R ms | vs Clang | vs NumPy | vs R |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Backward | 0.07582 | 0.12010 | 2.23733 | 4.49801 | 1.58× | 29.51× | 59.33× |
+| Forward | 0.09257 | 0.09540 | 2.80125 | 4.38499 | 1.03× | 30.26× | 47.37× |
+| Nearest | 0.10584 | 0.10550 | 4.76496 | 9.57203 | 1.00× | 45.02× | 90.44× |
+| Rolling peers | 0.12900 | 0.13460 | 5.25854 | 6.26683 | 1.04× | 40.76× | 48.58× |
+| Pair hash | 0.04495 | 0.04500 | 1.03996 | 46.44394 | 1.00× | 23.13× | 1033.14× |
 
-| Kernel | Rust µs | Clang -O3 µs | NumPy µs | vs C | vs NumPy | Output sum |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Backward ASOF | 179.263 | 230.906 | 186.378 | 1.29× | 1.04× | 397,529,325 |
-| Radix hash | 5.032 | 6.281 | 34.076 | 1.25× | 6.77× | 60,488,683,400,157 |
+Maximum absolute differences from Rust across every output element follow. Sums include −1 for misses and use zero-based positions within each industry.
 
-The input contains 28,192 explicit UTC transition timestamps from the [tzdata 2025.2 distribution](https://pypi.org/project/tzdata/2025.2/), in zone order. ASOF probes a sorted copy, so every probe has an exact match. The hash benchmark processes one Int64 column. All three output arrays agree byte for byte for each kernel. Startup, sorting, file I/O and disk indexes are outside the timers. These results do not establish throughput on large financial panels.
+| Kernel | Rust sum | Misses | Clang error | NumPy error | R error |
+|---|---:|---:|---:|---:|---:|
+| Backward | 83,175,511 | 197,529 | 0 | 0 | 0 |
+| Forward | 82,832,333 | 198,347 | 0 | 0 | 0 |
+| Nearest | 106,427,292 | 157,759 | 0 | 0 | 0 |
+| Rolling peers | 3121.3897999999895 | — | 0 | 5.947e-15 | 5.947e-15 |
+| Pair hash | 711,083,002,290,361 | — | 0 | 0 | 0 |
+<!-- /measurements -->
 
-Run `scripts/verify.sh` with Cargo, rustfmt, Clippy, Clang and uv to regenerate the measurements and run the local checks. SciPy independently checks sample variance. NumPy supplies the timed Python kernels.
+The [recorded run](benchmarks/results.json) includes raw batch times, versions, input and output SHA-256 digests, checksum differences and results for all 49 industries. ASOF probes each day against days in the same industry with absolute return ≥2%, allowing a five-calendar-day gap. Rolling sums exclude the current return over the trailing 30 calendar days. The pair hash folds industry and day into a 32-bit state.
+
+Each native sample includes four workers processing disjoint groups, ten full passes per worker over its block and thread startup and joins, normalized to one panel pass. Clang uses `-O3 -mcpu=native` and pthreads. Rust uses scoped threads, fat LTO and one codegen unit. Both reuse output buffers. NumPy and base R use one vectorized pass per sample including result allocation. R implements unsigned mixing with exact arithmetic on 16-bit halves. These are in-process throughput measurements on a shared host. They exclude startup of the executables, reading, sorting, group discovery and file output. Small timing differences can change across runs.
+
+The independent DuckDB check compares all backward match IDs, all 330,652 rolling windows and all industry counts, means, standard deviations and extrema with a 1 MiB SQLite cache target. The largest absolute difference in rolling sums was below 10⁻¹⁰. All backward match IDs agreed. The FE example retained 12,397 observations in the largest year. No file-throughput advantage over DuckDB, Polars or Stata is established.
+
+## Library and limits
+
+`paneljoin_core::Engine::run` accepts a path, key expressions, time and value names, an `Operation` and any `Write` destination. Disk operations run on one database connection. The JSON array reader uses a bounded producer queue. Collapse handles one unweighted measure per invocation. String keys, arbitrary Stata options and weights are unsupported. Extreme dynamic ranges can still degrade floating-point removal accuracy.
+
+For one group, `asof` accepts unordered probes and a sorted right slice. It uses NEON binary searches for backward and forward on little-endian ARM64, scalar tails and scalar nearest. `asof_sorted` uses a linear merge when both slices are ordered. Both use `usize::MAX` for misses. `rolling_peer_sum` is a plain floating-point fast path for sorted finite, nonmissing observations. `radix_pair` fuses the first two integer columns, and `radix_columns` handles arbitrary tuples. `grouped_blocks` partitions disjoint output ranges across scoped threads.
+
+## Local verification
+
+Run `./scripts/verify.sh` with Cargo, rustfmt, Clippy, Bash, Clang, uv and Python 3.12. The script uses Rscript when available. It rebuilds and checks parity, reruns the measurements in a temporary directory and checks the saved tables. Use `./scripts/verify.sh --record` to refresh the JSON and README together. See the [codebase ledger](docs/CODEBASE_LEDGER.md).
