@@ -1,0 +1,16 @@
+[package]
+name="paneljoin-cli"
+version="0.1.0"
+edition="2024"
+license="MIT"
+
+[dependencies]
+paneljoin-core={path="../paneljoin-core"}
+
+[[bin]]
+name="paneljoin"
+path="src/main.rs"
+
+[[bin]]
+name="kernel"
+path="../../benchmarks/kernel.rs"
